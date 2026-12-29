@@ -1,0 +1,41 @@
+name: Build IPA
+on: [workflow_dispatch]
+jobs:
+  ipa:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Préparer les fichiers web
+        run: |
+          if [ ! -f icon-1024.png ]; then sips -s format png WhatsApp*.jpeg --out icon-1024.png; fi
+          sips -z 1024 1024 icon-1024.png
+          mkdir www
+          cp index.html www/
+          cp icon-1024.png www/apple-touch-icon.png
+          curl -fL https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.2/jspdf.umd.min.js -o www/jspdf.js
+          sed -i '' 's#https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.2/jspdf.umd.min.js#jspdf.js#' www/index.html
+      - name: Créer le projet iOS
+        run: |
+          npm init -y
+          npm install @capacitor/core@8 @capacitor/ios@8
+          npm install -D @capacitor/cli@8
+          echo '{"appId":"com.magasin.bons","appName":"Magasin","webDir":"www"}' > capacitor.config.json
+          npx cap add ios
+          cp icon-1024.png "ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png"
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string Photographier les pièces" ios/App/App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string Choisir la photo d'une pièce" ios/App/App/Info.plist
+          npx cap sync ios
+      - name: Compiler sans signature
+        run: xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Créer l'IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/App.app Payload/
+          zip -r Magasin.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Magasin-ipa
+          path: Magasin.ipa
