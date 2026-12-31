@@ -50,7 +50,7 @@ footer #cam{width:76px;height:76px;margin-top:-44px;padding:0;border-radius:50%;
 <form id="conf" hidden>
 <label>Clé API Gemini<input id="cle" type="password" autocomplete="off"></label>
 <label>Modèle<input id="modele"></label>
-<button class="plein">Enregistrer</button><button type="button" id="test">Tester la connexion</button>
+<button class="plein">Enregistrer</button><button type="button" id="test">Tester la connexion</button><button type="button" id="sauver">Sauvegarder les bons</button><button type="button" id="restaurer">Restaurer une sauvegarde</button><input id="copie" type="file" accept=".json,application/json" hidden><p>Version 4</p>
 </form>
 </main>
 <footer>
@@ -73,7 +73,7 @@ async function afficher(){
     const d=document.createElement('div');d.className='c';
     const i=new Image();i.src=b.img;i.alt='';
     const t=document.createElement('div'),n=document.createElement('b'),s=document.createElement('small');
-    n.textContent='N° '+b.id+' · '+b.nom;s.textContent=b.date+' '+b.heure+' · Qté '+b.qte;t.append(n,s);
+    n.textContent='N° '+b.id+' · '+(b.nom||(enCours.has(b.id)?'Analyse en cours…':'À compléter (touchez)'));s.textContent=b.date+' '+b.heure+' · Qté '+b.qte+(b.sec?' · IA '+b.sec+' s':'');i.onclick=t.onclick=()=>editer(b);t.append(n,s);
     const x=document.createElement('button');x.textContent='✕';x.setAttribute('aria-label','Supprimer le bon');
     x.onclick=async()=>{if(confirm('Supprimer ce bon ?')){await req(store('readwrite').delete(b.id));afficher()}};
     d.append(i,t,x);return d}));
@@ -82,53 +82,76 @@ async function afficher(){
 }
 async function reduire(f){
   const i=new Image(),u=URL.createObjectURL(f);i.src=u;await i.decode();
-  const k=Math.min(1,1280/Math.max(i.width,i.height)),c=document.createElement('canvas');
+  const k=Math.min(1,768/Math.max(i.width,i.height)),c=document.createElement('canvas');
   c.width=i.width*k;c.height=i.height*k;c.getContext('2d').drawImage(i,0,0,c.width,c.height);
-  URL.revokeObjectURL(u);return c.toDataURL('image/jpeg',.75)
+  URL.revokeObjectURL(u);return c.toDataURL('image/jpeg',.7)
 }
 const pause=ms=>new Promise(ok=>setTimeout(ok,ms));
+const limite=p=>Promise.race([p,pause(8000).then(()=>{throw Object.assign(Error('délai dépassé'),{code:503})})]);
 async function analyser(img){
-  const choisi=lire('modele','gemini-flash-latest');let erreur;
-  for(const m of[choisi,choisi,'gemini-flash-lite-latest','gemini-flash-lite-latest']){
-    try{return await appeler(img,m)}
-    catch(e){erreur=e;if(![429,500,503].includes(e.code))throw e;dire('Modèle occupé, nouvel essai…');await pause(2500)}
+  const choisi=lire('modele2','gemini-flash-lite-latest');let erreur;
+  for(const m of[choisi,'gemini-flash-latest',choisi]){
+    try{return await limite(appeler(img,m,true))}
+    catch(e){erreur=e;
+      if(e.code===400){try{return await limite(appeler(img,m,false))}catch(f){erreur=f}}
+      if(![400,429,500,503,undefined].includes(erreur.code))throw erreur;
+      dire('Nouvel essai…')}
   }
   throw erreur
 }
-async function appeler(img,modele){
+async function appeler(img,modele,rapide){
   const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+encodeURIComponent(modele)+':generateContent',{
     method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':lire('cle','')},
     body:JSON.stringify({contents:[{parts:[
-      {text:'Identifie l’article photographié, quel qu’il soit (souvent des pièces d’engins et de véhicules, filtres, huiles, pneus, mais aussi outils ou autre matériel). Dans "role", décris en une phrase à quoi il sert. Réponds en français, en JSON : {"nom":"","role":"","reference":""}. Recopie la référence seulement si elle est lisible. N’invente rien ; en cas de doute, écris « à vérifier ».'},
+      {text:'Identifie l’article photographié, quel qu’il soit (souvent des pièces d’engins et de véhicules, filtres, huiles, pneus, mais aussi outils ou autre matériel). Dans "role", dis à quoi il sert en 10 mots maximum. S’il y a plusieurs objets, choisis le principal. Réponds en français, en JSON : {"nom":"","role":"","reference":""}. Recopie la référence seulement si elle est lisible. N’invente rien ; en cas de doute, écris « à vérifier ».'},
       {inline_data:{mime_type:'image/jpeg',data:img.split(',')[1]}}]}],
-      generationConfig:{responseMimeType:'application/json'}})});
+      generationConfig:{responseMimeType:'application/json',...(rapide&&{thinkingConfig:{thinkingLevel:'minimal'}})}})});
   const j=await r.json();
   if(!r.ok)throw Object.assign(Error(j.error?.message||r.status),{code:r.status});
   return JSON.parse(j.candidates[0].content.parts.map(p=>p.text||'').join(''))
 }
-$('voirbons').onclick=()=>{dire('');afficher();scrollTo(0,0)};
+$('voirbons').onclick=()=>{dire('');afficher();scrollTo(0,0);relancer()};
 $('cam').onclick=()=>{if(!lire('cle',''))return ouvrirConf('Ajoutez d’abord votre clé API Gemini.');$('fichier').click()};
+const enCours=new Set();
+const rafraichir=()=>{if(!$('liste').hidden)afficher()};
+async function traiter(id){
+  if(enCours.has(id)||!lire('cle',''))return;
+  enCours.add(id);rafraichir();
+  const debut=Date.now();
+  try{
+    const b=await req(store('readonly').get(id));if(!b)return;
+    const a=await analyser(b.img);
+    const n=await req(store('readonly').get(id));if(!n)return;
+    n.nom||=a.nom||'';n.role||=a.role||'';n.ref||=a.reference||'';n.sec=Math.max(1,Math.round((Date.now()-debut)/1000));
+    await req(store('readwrite').put(n));dire('Bon N° '+id+' identifié. Touchez-le pour vérifier.')
+  }catch(e){dire('Bon N° '+id+' non identifié : '+e.message+'. Touchez « Bons » pour réessayer.')}
+  finally{enCours.delete(id);rafraichir()}
+}
+async function relancer(){for(const b of await req(store('readonly').getAll()))if(!b.nom)await traiter(b.id)}
+function editer(b){
+  courant=b;$('bon').reset();$('photo').src=b.img;
+  $('nom').value=b.nom;$('role').value=b.role;$('ref').value=b.ref;$('qte').value=b.qte;
+  $('quand').textContent=b.date+' à '+b.heure;dire('');voir('bon')
+}
 $('fichier').onchange=async e=>{
   const f=e.target.files[0];e.target.value='';if(!f)return;
-  const img=await reduire(f),now=new Date();
-  courant={img,date:now.toLocaleDateString('fr-FR'),heure:now.toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})};
-  $('bon').reset();$('photo').src=img;$('quand').textContent=courant.date+' à '+courant.heure;
-  voir('bon');dire('Analyse en cours…');const ce=courant;
-  try{const a=await analyser(img);if(ce!==courant)return;
-    $('nom').value||=a.nom||'';$('role').value||=a.role||'';$('ref').value||=a.reference||'';
-    dire('Vérifiez les informations avant d’enregistrer.')}
-  catch(err){if(ce===courant)dire('Analyse impossible : '+err.message+'. Saisissez à la main.')}
+  try{
+    const img=await reduire(f),now=new Date();
+    const id=await req(store('readwrite').add({img,nom:'',role:'',ref:'',qte:1,date:now.toLocaleDateString('fr-FR'),heure:now.toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}));
+    dire('Bon N° '+id+' enregistré. Vous pouvez photographier la pièce suivante.');traiter(id)
+  }catch{dire('Enregistrement impossible : photo illisible ou stockage plein.')}
 };
 $('bon').onsubmit=async e=>{e.preventDefault();
-  try{await req(store('readwrite').add({...courant,nom:$('nom').value,role:$('role').value,ref:$('ref').value,qte:$('qte').value}));
+  try{const n=await req(store('readonly').get(courant.id))||courant;
+    await req(store('readwrite').put({...n,nom:$('nom').value,role:$('role').value,ref:$('ref').value,qte:$('qte').value}));
     courant=null;dire('Bon enregistré.');afficher()}
   catch{dire('Enregistrement impossible : stockage indisponible ou plein.')}
 };
 $('annuler').onclick=()=>{courant=null;dire('');afficher()};
-function ouvrirConf(t){dire(t||'');$('cle').value=lire('cle','');$('modele').value=lire('modele','gemini-flash-latest');voir('conf')}
+function ouvrirConf(t){dire(t||'');$('cle').value=lire('cle','');$('modele').value=lire('modele2','gemini-flash-lite-latest');voir('conf')}
 $('reg').onclick=()=>{courant=null;ouvrirConf()};
 $('conf').onsubmit=e=>{e.preventDefault();
-  try{localStorage.setItem('cle',$('cle').value.replace(/[^\x21-\x7E]/g,''));localStorage.setItem('modele',$('modele').value.trim()||'gemini-flash-latest');dire('Réglages enregistrés.')}catch{dire('Stockage indisponible.')}
+  try{localStorage.setItem('cle',$('cle').value.replace(/[^\x21-\x7E]/g,''));localStorage.setItem('modele2',$('modele').value.trim()||'gemini-flash-lite-latest');dire('Réglages enregistrés.')}catch{dire('Stockage indisponible.')}
   afficher()};
 $('test').onclick=async()=>{
   dire('Test en cours…');
@@ -136,13 +159,39 @@ $('test').onclick=async()=>{
     const j=await r.json();dire(r.ok?'Connexion réussie : clé et modèle valides.':'Erreur '+r.status+' : '+(j.error?.message||''))}
   catch(e){dire('Le téléphone n’atteint pas Google ('+e.message+'). Essayez en Wi-Fi, sans VPN ni bloqueur de contenu.')}
 };
+$('sauver').onclick=async()=>{
+  const bons=await req(store('readonly').getAll());
+  if(!bons.length)return dire('Aucun bon à sauvegarder.');
+  const nom='bons-sauvegarde-'+new Date().toISOString().slice(0,10)+'.json';
+  const f=new File([JSON.stringify(bons)],nom,{type:'application/json'});
+  if(navigator.canShare?.({files:[f]})){try{await navigator.share({files:[f]});return dire(bons.length+' bons exportés. Vérifiez que le fichier est bien enregistré.')}catch(e){if(e.name==='AbortError')return}}
+  const a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=nom;a.click();
+  dire(bons.length+' bons exportés. Vérifiez le dossier Téléchargements.')
+};
+$('restaurer').onclick=()=>$('copie').click();
+$('copie').onchange=async e=>{
+  const f=e.target.files[0];e.target.value='';if(!f)return;
+  try{
+    const bons=JSON.parse(await f.text());
+    if(!Array.isArray(bons)||!bons.every(b=>String(b.img).startsWith('data:image/')))throw 0;
+    const la=await req(store('readonly').getAll());
+    const cle=b=>b.date+b.heure+b.img;
+    const connus=new Set(la.map(cle)),pris=new Set(la.map(b=>b.id));let n=0;
+    for(const b of bons){
+      if(connus.has(cle(b)))continue;
+      const c={...b};if(pris.has(c.id))delete c.id;
+      pris.add(await req(store('readwrite').add(c)));connus.add(cle(b));n++
+    }
+    afficher();dire(n+' bons restaurés.')
+  }catch{dire('Ce fichier n’est pas une sauvegarde valide, ou le stockage est plein.')}
+};
 $('pdf').onclick=async()=>{
   const bons=await req(store('readonly').getAll());
   if(!bons.length)return dire('Aucun bon à exporter.');
   const p=new jspdf.jsPDF();let y=25;
   p.setFontSize(16);p.text('Bons d’entrée',14,15);p.setFontSize(10);
   for(const b of bons){
-    const l=p.splitTextToSize(`N° ${b.id}  -  ${b.date} ${b.heure}\n${b.nom}\nQuantité : ${b.qte}\nRéférence : ${b.ref||'-'}\nRôle : ${b.role||'-'}`,135);
+    const l=p.splitTextToSize(`N° ${b.id}  -  ${b.date} ${b.heure}\n${b.nom||'(à compléter)'}\nQuantité : ${b.qte}\nRéférence : ${b.ref||'-'}\nRôle : ${b.role||'-'}`,135);
     const h=Math.max(45,l.length*4.5+8);
     if(y+h>285){p.addPage();y=15}
     const g=p.getImageProperties(b.img),k=Math.min(40/g.width,40/g.height);
@@ -154,7 +203,7 @@ $('pdf').onclick=async()=>{
 };
 const o=indexedDB.open('magasin',1);
 o.onupgradeneeded=()=>o.result.createObjectStore('bons',{keyPath:'id',autoIncrement:true});
-o.onsuccess=()=>{db=o.result;afficher()};
+o.onsuccess=()=>{db=o.result;afficher();relancer()};
 o.onerror=()=>dire('Stockage indisponible (navigation privée ?).');
 </script>
 </body>
